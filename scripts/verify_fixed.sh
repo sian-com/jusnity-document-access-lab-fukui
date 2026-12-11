@@ -35,7 +35,10 @@ http() {
 
 expect_code() {
   local name="$1" want="$2" got="$3"
-  [[ "$got" == "$want" ]] || fail "${name}: expected HTTP ${want}, got ${got} (body: $(head -c 200 "$TMP_DIR/${name}.body" 2>/dev/null))"
+  if [[ "$got" != "$want" ]]; then
+    # 本文の先頭だけを UTF-8 として安全に切り詰めて表示する（マルチバイト文字の途中で切らない）
+    fail "${name}: expected HTTP ${want}, got ${got} (body: $(python3 -c 'import sys; print(open(sys.argv[1], "rb").read()[:300].decode("utf-8", "replace"))' "$TMP_DIR/${name}.body" 2>/dev/null || true))"
+  fi
 }
 
 expect_json() {
