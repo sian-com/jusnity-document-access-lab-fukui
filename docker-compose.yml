@@ -1,4 +1,4 @@
-name: jusnity-lab-d19-main
+name: jusnity-lab-d19-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_job_portal"]
       interval: 2s
@@ -19,25 +21,34 @@ services:
     build: ./app
     environment:
       DATABASE_URL: postgresql://portal_app:portal_app_demo_pass@db:5432/lab_job_portal
-      PUBLIC_ROOT: /srv/portal_public
-      # 設定漏れ：書類の保存先が公開領域の中にある
-      DOC_STORAGE_DIR: /srv/portal_public/uploads
+      # 層1（保存場所）：書類の保存先は Web 公開領域の外。このボリュームは api だけがマウントする
+      DOC_STORAGE_DIR: /srv/portal_private/documents
     volumes:
-      - portal_public_uploads:/srv/portal_public/uploads
+      - portal_private_documents:/srv/portal_private/documents
     depends_on:
       db:
         condition: service_healthy
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
     volumes:
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      # 設定漏れ：書類の保存先をゲートウェイにも渡し、静的ファイルとして配信している
-      - portal_public_uploads:/srv/portal_public/uploads:ro
     depends_on:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-20780}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
 
 volumes:
-  portal_public_uploads:
+  portal_private_documents:
