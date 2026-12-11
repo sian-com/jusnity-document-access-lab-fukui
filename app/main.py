@@ -22,6 +22,9 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 # このボリュームは api コンテナだけがマウントし、ゲートウェイからは見えない。
 DOC_STORAGE_DIR = pathlib.Path(os.environ.get("DOC_STORAGE_DIR", "/srv/portal_private/documents"))
 SEED_DIR = pathlib.Path(__file__).resolve().parent / "seed_docs"
+# サイトマップと robots.txt の絶対 URL は設定値から作る（要求の Host ヘッダーをそのまま使うと、
+# 偽の Host を送られたときに他所の URL が載り、キャッシュ汚染の入り口になり得るため）
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:20780").rstrip("/")
 
 SERVICE_ID = "jusnity-document-portal-lab"
 VARIANT = "hardened-solution"
@@ -198,17 +201,17 @@ def job_page(job_id: int):
 
 
 @app.get("/robots.txt", response_class=PlainTextResponse)
-def robots(request: Request):
+def robots():
     # 層2（発見経路）：書類 API と旧公開パスをクロール対象から外す（補助。アクセス制御の代わりではない）
-    base = str(request.base_url).rstrip("/")
+    base = PUBLIC_BASE_URL
     return PlainTextResponse(
         f"User-agent: *\nDisallow: /api/\nDisallow: /uploads/\nSitemap: {base}/sitemap.xml\n"
     )
 
 
 @app.get("/sitemap.xml")
-def sitemap(request: Request):
-    base = str(request.base_url).rstrip("/")
+def sitemap():
+    base = PUBLIC_BASE_URL
     locs = "".join(f"<url><loc>{html.escape(base + p)}</loc></url>" for p in PUBLIC_PAGES)
     xml = (
         "<?xml version='1.0' encoding='UTF-8'?>"

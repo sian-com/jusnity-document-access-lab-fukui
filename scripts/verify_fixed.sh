@@ -139,7 +139,13 @@ expect_code uploads_root 404 "$(http uploads_root GET /uploads/)"
 if grep -qF "/uploads/" "$TMP_DIR/upload_a.body" "$TMP_DIR/list_yamada.body"; then fail "API responses still expose /uploads/ URLs"; fi
 
 storage_scan "$marker_a" > "$TMP_DIR/scan1.json"
-gw_hits="$(docker compose exec -T gateway sh -c 'grep -rlE "LAB-DOC-|LAB-UPLOAD-" /srv /usr/share/nginx /etc/nginx /var/www /tmp 2>/dev/null || true')"
+# ゲートウェイのファイル全体（/proc・/sys・/dev を除く）を root で走査する。同じ式で nginx の設定の listen が
+# 見つかることを先に確かめ、find・grep が動かないのに「0件」と報告しない（失敗なら非ゼロ終了で止める）
+gw_scan='set -- \( -path /proc -o -path /sys -o -path /dev \) -prune -o -type f -size -2000k
+find /etc/nginx "$@" -name "*.conf" -exec grep -l listen {} + 2>/dev/null | grep -q . || { echo "gateway scan self-check failed" >&2; exit 4; }
+find / "$@" -exec grep -lE "LAB-DOC-|LAB-UPLOAD-|090-0000-" {} + 2>/dev/null
+exit 0'
+gw_hits="$(docker compose exec -T -u 0 gateway sh -c "$gw_scan")" || fail "could not scan the gateway container filesystem"
 [[ -z "$gw_hits" ]] || fail "document content is visible inside the gateway container: ${gw_hits}"
 api_cid="$(docker compose ps -q api)"
 db_cid="$(docker compose ps -q db)"

@@ -23,6 +23,8 @@ services:
       DATABASE_URL: postgresql://portal_app:portal_app_demo_pass@db:5432/lab_job_portal
       # 層1（保存場所）：書類の保存先は Web 公開領域の外。このボリュームは api だけがマウントする
       DOC_STORAGE_DIR: /srv/portal_private/documents
+      # サイトマップ・robots.txt の絶対 URL の基準（要求の Host ヘッダーは使わない）
+      PUBLIC_BASE_URL: http://127.0.0.1:${LAB_PORT:-20780}
     volumes:
       - portal_private_documents:/srv/portal_private/documents
     depends_on:
