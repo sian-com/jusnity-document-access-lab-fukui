@@ -75,7 +75,8 @@ import json, os, pathlib, sys
 d = pathlib.Path(os.environ["DOC_STORAGE_DIR"])
 names = sorted(p.name for p in d.iterdir() if p.is_file())
 hits = {m: sorted(p.name for p in d.iterdir() if p.is_file() and m.encode() in p.read_bytes()) for m in sys.argv[1:]}
-print(json.dumps({"dir": str(d), "mode": oct(d.stat().st_mode & 0o777), "names": names, "hits": hits}))
+modes = {p.name: oct(p.stat().st_mode & 0o777) for p in d.iterdir() if p.is_file()}
+print(json.dumps({"dir": str(d), "mode": oct(d.stat().st_mode & 0o777), "names": names, "hits": hits, "file_modes": modes}))
 PY
 }
 
@@ -154,6 +155,9 @@ if scan["dir"].startswith(("/srv/portal_public", "/usr/share/nginx", "/var/www")
     sys.exit(f"FAIL: DOC_STORAGE_DIR {scan['dir']} is inside a web root")
 if scan["mode"] != "0o700":
     sys.exit(f"FAIL: storage dir mode {scan['mode']} != 0o700")
+bad_modes = {n: m for n, m in scan["file_modes"].items() if m != "0o600"}
+if not scan["file_modes"] or bad_modes:
+    sys.exit(f"FAIL: document files must be 0o600, got {bad_modes or scan['file_modes']}")
 if len(scan["hits"][marker_a]) != 1:
     sys.exit(f"FAIL: uploaded document not stored exactly once in private storage: {scan['hits']}")
 stored = scan["hits"][marker_a][0]
@@ -187,7 +191,21 @@ if internal != "true":
     sys.exit("FAIL: db network is not internal")
 if not pid1_uid.isdigit() or pid1_uid == "0":
     sys.exit(f"FAIL: api PID 1 runs as root (uid={pid1_uid})")
-print(f"PASS [1]: legacy/predictable/new /uploads/ URLs all 404, gateway mounts only its config, files are in {scan['dir']} (0700, random names), only 127.0.0.1:{port} is published, db network internal, api uid={pid1_uid}.")
+api_nets = inspect(api_cid, "{{json .NetworkSettings.Networks}}")
+not_internal = [n for n in api_nets
+                if subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", n], text=True).strip() != "true"]
+if not api_nets or not_internal:
+    sys.exit(f"FAIL: api must join only internal networks (no egress), non-internal: {not_internal}")
+host_cfg = inspect(api_cid, "{{json .HostConfig}}")
+if "ALL" not in (host_cfg.get("CapDrop") or []) or host_cfg.get("CapAdd"):
+    sys.exit(f"FAIL: api must drop all capabilities (CapDrop={host_cfg.get('CapDrop')}, CapAdd={host_cfg.get('CapAdd')})")
+if not any(o.startswith("no-new-privileges") for o in (host_cfg.get("SecurityOpt") or [])):
+    sys.exit(f"FAIL: api lacks no-new-privileges (SecurityOpt={host_cfg.get('SecurityOpt')})")
+if host_cfg.get("ReadonlyRootfs") is not True:
+    sys.exit("FAIL: api root filesystem is not read-only")
+print(f"PASS [1]: legacy/predictable/new /uploads/ URLs all 404, gateway mounts only its config, files are in {scan['dir']} "
+      f"(dir 0700, files 0600, new uploads random names), only 127.0.0.1:{port} is published, db and api networks internal (api has no egress), "
+      f"api uid={pid1_uid} with all capabilities dropped, no-new-privileges and a read-only root filesystem.")
 PY
 
 echo "=== [2] Layer 2 (discovery): sitemap, robots.txt, X-Robots-Tag, no listings, crawler finds no documents ==="
@@ -265,11 +283,13 @@ expect_code cross_s1 404 "$(http cross_s1 GET /api/documents/1/content tok_seeke
 expect_code cross_sa 404 "$(http cross_sa GET "/api/documents/${doc_a}/content" tok_seeker_sato)"; expect_json cross_sa "$deny_404"
 expect_code missing 404 "$(http missing GET /api/documents/99999/content tok_seeker_yamada)"; expect_json missing "$deny_404"
 expect_code cross_y5 404 "$(http cross_y5 GET /api/documents/5/content tok_seeker_yamada)"; expect_json cross_y5 "$deny_404"
-for n in noauth_1 noauth_3 noauth_a badtok_1 wdtok_5 empty_1 cross_y3 cross_s1 cross_sa missing cross_y5; do
+expect_code badid_txt 404 "$(http badid_txt GET /api/documents/abc/content tok_seeker_yamada)"; expect_json badid_txt "$deny_404"
+expect_code badid_big 404 "$(http badid_big GET /api/documents/99999999999/content tok_seeker_yamada)"; expect_json badid_big "$deny_404"
+for n in noauth_1 noauth_3 noauth_a badtok_1 wdtok_5 empty_1 cross_y3 cross_s1 cross_sa missing cross_y5 badid_txt badid_big; do
   if grep -qE 'LAB-DOC-|LAB-UPLOAD-|090-0000-' "$TMP_DIR/${n}.body"; then fail "${n} leaked document content"; fi
 done
 expect_header own_1 "Cache-Control" "no-store"
-echo "PASS [3]: 6 unauthenticated/invalid requests -> 401, 5 non-owner/missing requests -> identical 404, owners -> 200 with Cache-Control: no-store."
+echo "PASS [3]: 6 unauthenticated/invalid requests -> 401, 7 non-owner/missing/invalid-id requests -> identical 404, owners -> 200 with Cache-Control: no-store."
 
 echo "=== [4] Layer 4 (operations): withdrawn members' documents are deleted and every download is logged ==="
 left_withdrawn="$(psql_q "SELECT count(*) FROM portal_documents d LEFT JOIN portal_members m ON m.member_id = d.owner_member_id WHERE m.member_id IS NULL OR m.member_status <> 'active';")"
@@ -290,6 +310,8 @@ expect_code withdraw 200 "$(http withdraw POST /api/account/withdraw tok_seeker_
 expect_json withdraw '{"status": "withdrawn", "deleted_documents": 2}'
 rows_3="$(psql_q "SELECT count(*) FROM portal_documents WHERE owner_member_id = 3;")"
 [[ "$rows_3" == "0" ]] || fail "M-1003 still has ${rows_3} document rows after withdrawal"
+revoked="$(psql_q "SELECT count(*) FROM portal_members WHERE member_id IN (3, 4) AND api_token LIKE 'revoked:%';")"
+[[ "$revoked" == "2" ]] || fail "withdrawn members' tokens are not revoked in the DB (${revoked}/2)"
 expect_code after_me 401 "$(http after_me GET /api/me/documents tok_seeker_suzuki)"
 expect_code after_4 401 "$(http after_4 GET /api/documents/4/content tok_seeker_suzuki)"
 expect_code after_y1 200 "$(http after_y1 GET /api/documents/1/content tok_seeker_yamada)"
@@ -315,6 +337,7 @@ docker compose exec -T api python3 - <<'PY'
 import os, sys, psycopg
 checks = [
     ("select_logs", "SELECT * FROM document_access_logs LIMIT 1"),
+    ("select_member_name", "SELECT display_name FROM portal_members LIMIT 1"),
     ("update_logs", "UPDATE document_access_logs SET decision = 'allowed'"),
     ("delete_logs", "DELETE FROM document_access_logs"),
     ("delete_member", "DELETE FROM portal_members WHERE member_id = 1"),
@@ -336,7 +359,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
                 pass
             if exc.sqlstate != "42501":
                 sys.exit(f"FAIL: {label} failed with unexpected sqlstate={exc.sqlstate}")
-print("PASS [4b]: the app role cannot read, update or delete document_access_logs, nor alter members' tokens or document owners (42501).")
+print("PASS [4b]: the app role cannot read, update or delete document_access_logs, read members' names, nor alter members' tokens or document owners (42501).")
 PY
 
 psql_q "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT actor_member_id, doc_id, decision FROM document_access_logs WHERE log_id > ${start_max_id} ORDER BY log_id) t;" > "$TMP_DIR/logs.json"
@@ -350,7 +373,7 @@ expected = [
     (1, a, A), (1, 1, A), (2, 3, A),                     # [N]
     (1, 2, A), (None, 2, U),                             # [2]
     (None, 1, U), (None, 3, U), (None, a, U), (None, 1, U), (None, 5, U), (None, 1, U),
-    (1, 3, F), (2, 1, F), (2, a, F), (1, 99999, F), (1, 5, F),   # [3]
+    (1, 3, F), (2, 1, F), (2, a, F), (1, 99999, F), (1, 5, F), (1, None, F), (1, None, F),   # [3]
     (3, b, A), (3, 4, A), (None, 4, U), (1, 1, A),       # [4]
 ]
 actual = [(r["actor_member_id"], r["doc_id"], r["decision"]) for r in rows]

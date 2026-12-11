@@ -14,7 +14,7 @@ from typing import Optional
 
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import FastAPI, Header, HTTPException, Path, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
 DATABASE_URL = os.environ["DATABASE_URL"]
@@ -28,6 +28,8 @@ VARIANT = "hardened-solution"
 ALLOWED_KINDS = {"resume": "履歴書", "career": "職務経歴書"}
 MAX_UPLOAD_BYTES = 64 * 1024
 STORAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+DOC_ID_RE = re.compile(r"^[0-9]{1,10}$")
+DOC_ID_MAX = 2147483647
 
 JOBS = {
     1: {"title": "生産管理スタッフ", "company": "架空サンプル製作所", "area": "サンプル県みほん市"},
@@ -55,8 +57,17 @@ def storage_path(storage_name: str) -> pathlib.Path:
     return DOC_STORAGE_DIR / storage_name
 
 
+def parse_doc_id(raw: str) -> Optional[int]:
+    """書類IDとして解釈できない値（数字以外・範囲外）は None にする（拒否として記録するため、422 で門前払いしない）。"""
+    if not DOC_ID_RE.fullmatch(raw):
+        return None
+    value = int(raw)
+    return value if 1 <= value <= DOC_ID_MAX else None
+
+
 def purge_withdrawn_documents() -> None:
-    """層4（運用）：退会済み会員の書類（DB の行と本体ファイル）を削除し、会員の氏名も消す。"""
+    """層4（運用）：退会済み会員の書類（DB の行と本体ファイル）を削除し、会員の氏名も消す。
+    会員の行を更新すると、DB のトリガーがログイン用トークンを使えない値に置き換える。"""
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
@@ -69,10 +80,7 @@ def purge_withdrawn_documents() -> None:
         rows = cur.fetchall()
         if rows:
             cur.execute("DELETE FROM portal_documents WHERE doc_id = ANY(%s)", ([r["doc_id"] for r in rows],))
-        cur.execute(
-            "UPDATE portal_members SET display_name = '（退会済み）' "
-            "WHERE member_status <> 'active' AND display_name <> '（退会済み）'"
-        )
+        cur.execute("UPDATE portal_members SET display_name = '（退会済み）' WHERE member_status <> 'active'")
     for r in rows:
         storage_path(r["storage_name"]).unlink(missing_ok=True)
 
@@ -235,6 +243,14 @@ async def upload_document(
         fh.write(body)
     try:
         with get_conn() as conn, conn.cursor() as cur:
+            # 層4（運用）：同時に退会が進んでいても書類が残らないよう、会員の行を共有ロックして有効か確かめてから登録する
+            # （退会処理は会員の行を更新してから書類を消すので、どちらかが必ずもう一方を待つ）
+            cur.execute(
+                "SELECT member_id FROM portal_members WHERE member_id = %s AND member_status = 'active' FOR SHARE",
+                (member["member_id"],),
+            )
+            if not cur.fetchone():
+                raise HTTPException(status_code=401, detail="authentication_required")
             cur.execute(
                 "INSERT INTO portal_documents (owner_member_id, doc_kind, original_name, storage_name) "
                 "VALUES (%s, %s, %s, %s) RETURNING doc_id",
@@ -269,9 +285,11 @@ def my_documents(authorization: Optional[str] = Header(default=None)):
 
 @app.get("/api/documents/{doc_id}/content")
 def document_content(
-    doc_id: int = Path(ge=1, le=2147483647),
+    doc_id: str,
     authorization: Optional[str] = Header(default=None),
 ):
+    # 書類IDとして解釈できない要求も、存在しない書類と同じ扱いで拒否して記録する（doc_id は NULL）
+    doc_id = parse_doc_id(doc_id)
     # 層3（認可）：ログインしているかを確かめ、さらにその書類の持ち主かを毎回確かめる
     member = find_member(authorization)
     if not member:
@@ -302,18 +320,19 @@ def document_content(
 @app.post("/api/account/withdraw")
 def withdraw(authorization: Optional[str] = Header(default=None)):
     member = authenticate_member(authorization)
-    # 層4（運用）：退会時に書類の行と本体ファイルを消し、会員の氏名も残さない
+    # 層4（運用）：退会時に書類の行と本体ファイルを消し、会員の氏名も残さない（トークンは DB のトリガーが無効にする）。
+    # 先に会員の行を更新して行ロックを取り、同時に進むアップロードを待たせてから書類を消す
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "DELETE FROM portal_documents WHERE owner_member_id = %s RETURNING storage_name",
-            (member["member_id"],),
-        )
-        names = [r["storage_name"] for r in cur.fetchall()]
         cur.execute(
             "UPDATE portal_members SET member_status = 'withdrawn', withdrawn_at = NOW(), "
             "display_name = '（退会済み）' WHERE member_id = %s",
             (member["member_id"],),
         )
+        cur.execute(
+            "DELETE FROM portal_documents WHERE owner_member_id = %s RETURNING storage_name",
+            (member["member_id"],),
+        )
+        names = [r["storage_name"] for r in cur.fetchall()]
     for name in names:
         storage_path(name).unlink(missing_ok=True)
     return {"status": "withdrawn", "deleted_documents": len(names)}

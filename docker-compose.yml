@@ -30,9 +30,18 @@ services:
         condition: service_healthy
     expose:
       - "8000"
+    # api は内部ネットワーク（frontend・backend）だけにつなぎ、外部へは通信できない。
+    # 権限も削る：全ケーパビリティを外し、特権昇格を禁じ、ルートファイルシステムを読み取り専用にする
     networks:
       - frontend
       - backend
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
 
   gateway:
     image: nginx:1.27-alpine
@@ -42,11 +51,17 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-20780}:8080"
+    security_opt:
+      - no-new-privileges:true
+    # ホストへのポート公開は edge、api への中継は内部ネットワーク frontend
     networks:
+      - edge
       - frontend
 
 networks:
+  edge:
   frontend:
+    internal: true
   backend:
     internal: true
 
